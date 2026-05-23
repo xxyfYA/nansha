@@ -443,3 +443,210 @@ class FileChunkedDistributedSampler(Sampler[int]):
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
+
+
+# ── Warmup datasets ─────────────────────────────────────────────
+
+class WarmupDataset(Dataset):
+    """Single-file warmup dataset: 24h boundary → h(t+24) initial state."""
+
+    def __init__(
+        self,
+        path,
+        warmup_steps,
+        btype_oh,
+        coords_xyz,
+        state_channels: tuple[int, ...] = (0, 1, 2),
+        lru_capacity: int = 1,
+    ):
+        from temporal_utils import validate_warmup_params
+
+        validate_warmup_params(warmup_steps)
+        if lru_capacity < 1:
+            raise ValueError(f"lru_capacity must be >= 1, got {lru_capacity}")
+
+        self.path = Path(path)
+        self.warmup_steps = int(warmup_steps)
+        self.btype_oh = btype_oh.float()
+        self.coords_xyz = coords_xyz.float()
+        self.state_channels = _validate_state_channels(state_channels)
+        self.num_channels = len(state_channels)
+        self.lru_capacity = int(lru_capacity)
+        self._cache: OrderedDict[Path, dict[str, torch.Tensor]] = OrderedDict()
+
+        entry = self._get_entry()
+        self.T = entry["graph"].size(0)
+        self.N = entry["graph"].size(1)
+        if self.btype_oh.size(0) != self.N:
+            raise ValueError(f"{self.path}: btype_oh N={self.btype_oh.size(0)} != file N={self.N}")
+        if self.coords_xyz.size(0) != self.N:
+            raise ValueError(f"{self.path}: coords_xyz N={self.coords_xyz.size(0)} != file N={self.N}")
+        from temporal_utils import num_warmup_samples
+        self._num_samples = num_warmup_samples(self.T, self.warmup_steps)
+
+    def __len__(self) -> int:
+        return self._num_samples
+
+    def _get_entry(self) -> dict[str, torch.Tensor]:
+        if self.path in self._cache:
+            self._cache.move_to_end(self.path)
+            return self._cache[self.path]
+        entry = _load_pt(self.path)
+        self._cache[self.path] = entry
+        while len(self._cache) > self.lru_capacity:
+            self._cache.popitem(last=False)
+        return entry
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if idx < 0 or idx >= self._num_samples:
+            raise IndexError(idx)
+
+        entry = self._get_entry()
+        W = self.warmup_steps
+        graph = entry["graph"]
+        num_nodes = self.N
+
+        state_zero = torch.zeros(num_nodes, self.num_channels)
+        storm_window = entry["storm"][idx : idx + W]
+        inner_window = entry["inner"][idx : idx + W]
+        target = graph[idx + W][..., list(self.state_channels)].contiguous()
+
+        storm_flat = storm_window.permute(1, 0, 2).reshape(num_nodes, -1)
+        inner_flat = inner_window.permute(1, 0, 2).reshape(num_nodes, -1)
+        features = torch.cat(
+            [state_zero, storm_flat, inner_flat, self.coords_xyz, self.btype_oh],
+            dim=-1,
+        ).contiguous()
+        return features, target
+
+
+class MultiWarmupDataset(Dataset):
+    """Multi-file warmup dataset aggregating all usable .pt files in a split."""
+
+    def __init__(
+        self,
+        data_dir,
+        warmup_steps,
+        btype_oh,
+        coords_xyz,
+        state_channels: tuple[int, ...] = (0, 1, 2),
+        lru_files_per_worker: int = 2,
+    ):
+        from temporal_utils import validate_warmup_params
+
+        validate_warmup_params(warmup_steps)
+        if lru_files_per_worker < 1:
+            raise ValueError(f"lru_files_per_worker must be >= 1, got {lru_files_per_worker}")
+
+        self.data_dir = Path(data_dir)
+        self.warmup_steps = int(warmup_steps)
+        self.btype_oh = btype_oh.float()
+        self.coords_xyz = coords_xyz.float()
+        self.state_channels = _validate_state_channels(state_channels)
+        self.num_channels = len(state_channels)
+        self.lru_files_per_worker = int(lru_files_per_worker)
+
+        manifest_path = self.data_dir / "manifest.json"
+        if not manifest_path.exists():
+            raise FileNotFoundError(
+                f"{manifest_path} not found. Run: python scripts/build_manifest.py "
+                f"{self.data_dir} --bundle_size_warn {self.warmup_steps}"
+            )
+        manifest = json.loads(manifest_path.read_text())
+        if "num_nodes" not in manifest or "files" not in manifest:
+            raise KeyError(f"{manifest_path}: manifest must contain 'num_nodes' and 'files'")
+        if self.btype_oh.size(0) != int(manifest["num_nodes"]):
+            raise ValueError(
+                f"btype_oh N={self.btype_oh.size(0)} != manifest num_nodes={manifest['num_nodes']}"
+            )
+        if self.coords_xyz.size(0) != int(manifest["num_nodes"]):
+            raise ValueError(
+                f"coords_xyz N={self.coords_xyz.size(0)} != manifest num_nodes={manifest['num_nodes']}"
+            )
+
+        self.num_nodes = int(manifest["num_nodes"])
+        self.files: list[Path] = []
+        self.file_T: list[int] = []
+        dropped = 0
+        for file_entry in manifest["files"]:
+            rel_path = file_entry["path"]
+            path = Path(rel_path)
+            if not path.is_absolute():
+                path = self.data_dir / path
+            if not path.exists():
+                raise FileNotFoundError(
+                    f"manifest references missing file {path}; rebuild manifest "
+                    f"with: python scripts/build_manifest.py {self.data_dir} "
+                    f"--bundle_size_warn {self.warmup_steps}"
+                )
+            T = int(file_entry["T"])
+            if T <= self.warmup_steps:
+                dropped += 1
+                continue
+            self.files.append(path)
+            self.file_T.append(T)
+
+        if dropped:
+            print(
+                f"[dataset] {self.data_dir.name}: dropped {dropped} files with "
+                f"T <= warmup_steps={self.warmup_steps}"
+            )
+        if not self.files:
+            raise RuntimeError(
+                f"{self.data_dir}: no files survive warmup_steps={self.warmup_steps} filter"
+            )
+
+        self.flat_index: list[tuple[int, int]] = []
+        for file_idx, T in enumerate(self.file_T):
+            for t in range(T - self.warmup_steps):
+                self.flat_index.append((file_idx, t))
+
+        self._cache: OrderedDict[int, dict[str, torch.Tensor]] = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self.flat_index)
+
+    def _get_entry(self, file_idx: int) -> dict[str, torch.Tensor]:
+        if file_idx in self._cache:
+            self._cache.move_to_end(file_idx)
+            return self._cache[file_idx]
+
+        entry = _load_pt(self.files[file_idx])
+        if entry["graph"].size(0) != self.file_T[file_idx]:
+            raise ValueError(
+                f"{self.files[file_idx]}: manifest T={self.file_T[file_idx]} "
+                f"!= file T={entry['graph'].size(0)}"
+            )
+        if entry["graph"].size(1) != self.num_nodes:
+            raise ValueError(
+                f"{self.files[file_idx]}: file N={entry['graph'].size(1)} "
+                f"!= manifest num_nodes={self.num_nodes}"
+            )
+
+        self._cache[file_idx] = entry
+        while len(self._cache) > self.lru_files_per_worker:
+            self._cache.popitem(last=False)
+        return entry
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if idx < 0 or idx >= len(self.flat_index):
+            raise IndexError(idx)
+
+        file_idx, t = self.flat_index[idx]
+        entry = self._get_entry(file_idx)
+        W = self.warmup_steps
+        graph = entry["graph"]
+        num_nodes = self.num_nodes
+
+        state_zero = torch.zeros(num_nodes, self.num_channels)
+        storm_window = entry["storm"][t : t + W]
+        inner_window = entry["inner"][t : t + W]
+        target = graph[t + W][..., list(self.state_channels)].contiguous()
+
+        storm_flat = storm_window.permute(1, 0, 2).reshape(num_nodes, -1)
+        inner_flat = inner_window.permute(1, 0, 2).reshape(num_nodes, -1)
+        features = torch.cat(
+            [state_zero, storm_flat, inner_flat, self.coords_xyz, self.btype_oh],
+            dim=-1,
+        ).contiguous()
+        return features, target

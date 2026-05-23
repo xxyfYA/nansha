@@ -219,7 +219,7 @@ def main():
         rank0_print(dist_ctx, f"[main] checkpoint name: {checkpoint_name}")
 
         rank0_print(dist_ctx, f"[main] loading coords from {CONFIG['coords_path']}")
-        coords_2d_cpu, btype_oh_cpu = load_static_coords(CONFIG["coords_path"])
+        coords_2d_cpu, _coords_xyz_cpu, btype_oh_cpu = load_static_coords(CONFIG["coords_path"])
         coords_2d_device = coords_2d_cpu.to(device)
         rank0_print(
             dist_ctx,

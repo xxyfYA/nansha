@@ -475,7 +475,7 @@ def main():
     num_channels = len(state_channels)
     selected_channel_names = tuple(CHANNEL_ORDER[channel] for channel in state_channels)
 
-    coords_2d_cpu, btype_oh_cpu = load_static_coords(args.coords)
+    coords_2d_cpu, _coords_xyz_cpu, btype_oh_cpu = load_static_coords(args.coords)
     coords_2d_device = coords_2d_cpu.to(device)
     btype_oh_device = btype_oh_cpu.to(device)
     num_nodes = coords_2d_cpu.size(0)
