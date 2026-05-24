@@ -2,4 +2,11 @@ __pycache__/
 *.pyc
 runs/
 *.pt
+*.pth
 *.mat
+*.xlsx
+*.zip
+*.tar.gz
+data/
+checkpoint*.pt
+best_*.pt
