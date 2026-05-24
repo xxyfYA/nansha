@@ -10,3 +10,4 @@ runs/
 data/
 checkpoint*.pt
 best_*.pt
+TRAINING_FRAMEWORK.md
